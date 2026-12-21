@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Case 012 — Kubernetes Access Control and Workload Hardening: RBAC, Secrets, and Pod Security | Lawrence Mbah</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css">
+<style>
+  .matrix { width:100%; max-width:100%; border-collapse:collapse; font-size:0.92rem; margin:1rem 0 1.5rem; }
+  .matrix th, .matrix td { text-align:left; padding:0.5rem 0.6rem; border-bottom:1px solid rgba(128,128,128,0.35); vertical-align:top; }
+  .matrix th { font-weight:600; }
+  .table-wrap { overflow-x:auto; }
+  pre.code { overflow-x:auto; font-family:var(--font-mono); font-size:0.85rem; line-height:1.5; padding:1rem; border:1px solid rgba(128,128,128,0.35); border-radius:6px; max-width:100%; }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <div class="mark"><a href="../index.html">Lawrence Mbah</a></div>
+    <nav>
+      <a href="../index.html#cases">Case files</a>
+      <a href="https://www.linkedin.com/" target="_blank" rel="noopener">LinkedIn</a>
+    </nav>
+  </div>
+</header>
+
+<div class="file-header">
+  <div class="wrap">
+    <a class="back" href="../index.html#cases">&larr; All case files</a>
+    <div class="file-meta">
+      <span>CASE 012</span>
+      <span class="status resolved" style="display:inline-block;">RESOLVED</span>
+      <span>ENV: kind v0.33.0 (Kubernetes 1.37), kubectl 1.35.12, Ubuntu (VirtualBox)</span>
+    </div>
+    <h1>Kubernetes access control and workload hardening: RBAC, secrets, and Pod Security</h1>
+    <p style="max-width:60ch; color:var(--ink-soft);">Three configuration controls on a local Kubernetes cluster, each tested by trying to break it: a least-privilege service account, Secrets and who can read them, and a namespace policy that refuses privileged containers.</p>
+    <div class="stack">
+      <span class="tag-pill">Kubernetes</span>
+      <span class="tag-pill">RBAC</span>
+      <span class="tag-pill">Secrets</span>
+      <span class="tag-pill">Pod Security Admission</span>
+      <span class="tag-pill">Least Privilege</span>
+    </div>
+  </div>
+</div>
+
+<article class="wrap">
+  <nav class="toc">
+    <a href="#summary">Summary</a>
+    <a href="#scope">Scope and limits</a>
+    <a href="#rbac">Phase 1: RBAC and least privilege</a>
+    <a href="#mistake">Phase 2: The cluster-admin shortcut</a>
+    <a href="#secrets">Phase 3: Secrets</a>
+    <a href="#psa">Phase 4: Pod Security</a>
+    <a href="#lessons">Lessons learned</a>
+  </nav>
+
+  <div class="case-body">
+
+    <h2 id="summary">Summary</h2>
+    <p>Case 007 scanned a Kubernetes cluster for problems and caught an attack in progress. This case is the configuration side: setting a cluster up so that less can go wrong. It covers three controls that cloud security roles ask about by name. <strong>RBAC</strong> (role-based access control) decides which identities can do what. <strong>Secrets</strong> hold passwords and keys, and are often misunderstood. <strong>Pod Security Admission</strong> makes the cluster refuse containers that ask for dangerous settings. Each control was tested by trying an action that should be allowed and one that should be blocked, and the results are shown below.</p>
+
+    <h2 id="scope">Scope and limits</h2>
+    <ul>
+      <li>One single-node <a href="https://kind.sigs.k8s.io/" target="_blank" rel="noopener">kind</a> cluster running in Docker on a lab VM, with fake demo values only. Nothing here is a production configuration.</li>
+      <li><strong>Version mismatch:</strong> the newest kind release built a Kubernetes 1.37 cluster, while the installed kubectl was 1.35.12, so kubectl printed a version-difference warning. The commands used are basic and worked, but the mismatch is outside the supported range.</li>
+      <li><strong>IPv6 workaround:</strong> pulling images failed because the VM tried an IPv6 address for the image registry and the connection was refused, while IPv4 worked. I turned IPv6 off for the session (a temporary setting that resets on reboot) and the pulls succeeded.</li>
+      <li><strong>Not covered:</strong> network policies (kind's default networking may not enforce them, so I did not build a test that could give a false result), encryption of Secrets at rest, and policy engines such as Kyverno or OPA.</li>
+    </ul>
+
+    <h2 id="rbac">Phase 1: RBAC and least privilege</h2>
+    <p>I created a namespace called <code>shop</code>, a service account called <code>viewer</code> (an identity for a program, not a person), and a pod to look at. Before granting anything, I asked the cluster whether the account could list pods. Kubernetes denies everything by default, and the answer was <strong>no</strong>.</p>
+    <figure>
+      <img src="screenshots/kac-rbac-before.png" alt="Terminal showing the command kubectl auth can-i list pods in namespace shop as the viewer service account, with the answer no">
+      <figcaption>Before any role is granted, the account cannot list pods.</figcaption>
+    </figure>
+    <p>I then created a Role named <code>pod-reader</code> that allows only <code>get</code>, <code>list</code> and <code>watch</code> on pods inside <code>shop</code>, and a RoleBinding attaching it to the account. Four tests followed:</p>
+    <div class="table-wrap">
+    <table class="matrix">
+      <thead><tr><th>Question asked as the <code>viewer</code> account</th><th>Answer</th></tr></thead>
+      <tbody>
+        <tr><td>List pods in <code>shop</code></td><td>yes</td></tr>
+        <tr><td>Delete pods in <code>shop</code></td><td>no</td></tr>
+        <tr><td>Read secrets in <code>shop</code></td><td>no</td></tr>
+        <tr><td>List pods in the <code>default</code> namespace</td><td>no</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figure>
+      <img src="screenshots/kac-rbac-limits.png" alt="Terminal showing the answers yes, no, no, no followed by a long list of the permissions the viewer service account holds, including pods with get, list and watch">
+      <figcaption>The allow and deny tests, followed by a full list of what the account can do.</figcaption>
+    </figure>
+    <p>The full permission list is longer than the single role would suggest. The extra lines (checking its own permissions, reading cluster health and version addresses, and so on) come from built-in default roles that Kubernetes gives every authenticated account. They are read-only basics and not additional power from the role I created; the only thing my role added is <code>get</code>, <code>list</code> and <code>watch</code> on pods.</p>
+
+    <h2 id="mistake">Phase 2: The cluster-admin shortcut</h2>
+    <p>A common real-world mistake is giving an application account <code>cluster-admin</code> "to make the error go away". To show the effect, I created a ClusterRoleBinding named <code>viewer-tmp-admin</code> giving the <code>viewer</code> account that role. Asking whether it could do every action on every resource returned <strong>yes</strong>, and so did reading secrets in <code>kube-system</code>, the namespace holding the cluster's own components. One shortcut turned a pod-reading account into a full cluster administrator.</p>
+    <figure>
+      <img src="screenshots/kac-admin-mistake.png" alt="Terminal showing the pod running, the cluster role binding viewer-tmp-admin being created, and two yes answers">
+      <figcaption>After the shortcut: both checks answer yes.</figcaption>
+    </figure>
+    <p>An audit found it. Listing every cluster-wide binding and keeping those that grant <code>cluster-admin</code> shows two built-in ones that kind creates (for the <code>system:masters</code> group and for the <code>kubeadm:cluster-admins</code> group), and the one I added. The one that stands out is the application account holding administrator rights.</p>
+    <figure>
+      <img src="screenshots/kac-admin-audit.png" alt="Terminal output of the audit listing cluster role bindings that grant cluster-admin, including the built-in bindings and viewer-tmp-admin">
+      <figcaption>The audit: built-in bindings for cluster administrators, and <code>viewer-tmp-admin</code>, the one that should not be there.</figcaption>
+    </figure>
+    <p>I deleted the binding and re-tested. Full admin rights returned <strong>no</strong> and listing pods in <code>shop</code> returned <strong>yes</strong>, so the excess was removed without breaking the intended access.</p>
+    <figure>
+      <img src="screenshots/kac-admin-removed.png" alt="Terminal showing the cluster role binding deleted, followed by the answers no and yes">
+      <figcaption>After removal: admin rights gone (<code>no</code>), intended access intact (<code>yes</code>).</figcaption>
+    </figure>
+
+    <h2 id="secrets">Phase 3: Secrets</h2>
+    <p>I created a Secret named <code>db-creds</code> holding a fake username and password. Viewing it shows the values as scrambled text, but that is base64 encoding, a way to write data as text, and not encryption. Decoding the password field with one command returned it immediately.</p>
+    <figure>
+      <img src="screenshots/kac-secret-create.png" alt="Terminal showing a secret created, its YAML with base64-encoded data fields, and the decoded password S3cr3t-Demo-123">
+      <figcaption>The stored values look scrambled, and decode in one step.</figcaption>
+    </figure>
+    <p>What does protect a Secret is the access rules around it. The <code>viewer</code> account was denied (<code>no</code>), while the cluster administrator was allowed (<code>yes</code>).</p>
+    <figure>
+      <img src="screenshots/kac-secret-access.png" alt="Terminal showing the can-i results for reading secrets: no for the viewer account and yes for the administrator">
+      <figcaption>Who can read secrets is decided by RBAC alone.</figcaption>
+    </figure>
+    <p>I then read the Secret directly from etcd, the database where Kubernetes stores everything, using the cluster's own certificates from inside the etcd pod. The password and username appeared in plain text. This cluster has no encryption at rest, so anyone who can reach the database or its backups can read every Secret. In a real environment access to etcd would be tightly restricted and many managed clusters encrypt Secrets at rest; I did not enable encryption here, so it is listed as a recommended control that was not tested.</p>
+    <figure>
+      <img src="screenshots/kac-secret-etcd.png" alt="Terminal output of the raw etcd record for the secret, with the password S3cr3t-Demo-123 and the username shopuser visible in plain text">
+      <figcaption>The raw database record: the password is readable.</figcaption>
+    </figure>
+
+    <h2 id="psa">Phase 4: Pod Security</h2>
+    <p>Pod Security Admission is a built-in check that runs when a pod is created. I labelled the <code>shop</code> namespace to <strong>enforce</strong> the strictest built-in level, <code>restricted</code>. Kubernetes warned that the existing <code>app</code> pod, which runs as root, would not meet the new level. Existing pods are not removed; only new pods are checked.</p>
+    <figure>
+      <img src="screenshots/kac-psa-label.png" alt="Terminal showing the namespace labelled with pod-security enforce restricted and a warning that the existing app pod violates the policy">
+      <figcaption>Enforcement turned on, with a warning about the existing pod.</figcaption>
+    </figure>
+    <p>I then tried to create a pod with <code>privileged: true</code>, which would give the container close to full access to the host. The cluster <strong>refused</strong> it, listing every rule it broke: privileged mode, privilege escalation not blocked, capabilities not dropped, not set to run as non-root, and no system-call filter profile.</p>
+    <figure>
+      <img src="screenshots/kac-psa-refused.png" alt="Terminal showing the privileged pod definition and the Forbidden error from the server listing the PodSecurity restricted violations">
+      <figcaption>The privileged pod is refused at creation.</figcaption>
+    </figure>
+    <p>A pod that follows the rules (runs as a non-root user, blocks privilege escalation, drops all Linux capabilities, uses the default system-call filter) was accepted.</p>
+    <figure>
+      <img src="screenshots/kac-psa-compliant.png" alt="Terminal showing the compliant pod definition and pod good-pod created">
+      <figcaption>The compliant pod is accepted (the screenshot shows it just after creation, still starting).</figcaption>
+    </figure>
+    <p>To confirm the policy was what stopped the first pod, I created the same privileged pod in the <code>default</code> namespace, which has no policy label. It was accepted, and I deleted it immediately.</p>
+    <figure>
+      <img src="screenshots/kac-psa-default-ns.png" alt="Terminal showing the privileged pod created in the default namespace and then deleted">
+      <figcaption>Same pod, unlabelled namespace: accepted, then deleted straight away.</figcaption>
+    </figure>
+
+    <h2 id="lessons">Lessons learned</h2>
+    <p>The clearest lesson is that these controls fail quietly. The over-privileged account worked perfectly and raised no error; only an audit of the bindings revealed it. The Secret looked protected and was not. Neither problem would have appeared in an ordinary functional test, which is why each control here was tested by trying something that should fail.</p>
+    <p>Second, the controls cover different things and none is enough alone. RBAC decides who may do what, and Pod Security decides what a pod may be. Pod Security does not control who can create pods, and RBAC does not stop a permitted pod from asking for dangerous settings. Creating pods in a namespace can also allow reading that namespace's secrets by mounting them, which I did not test here and would check in a real review.</p>
+    <p>Third, honest limits matter. This ran on one lab cluster with demo values, with a version mismatch and a temporary network workaround, and it left encryption at rest and network policies untested. A real hardening exercise would add those and put the cluster's configuration under version control with review.</p>
+
+  </div>
+</article>
+
+<footer>
+  <div class="wrap">
+    Lawrence Mbah (Chima Mbah) · <a href="../index.html#cases">Back to case files</a>
+  </div>
+</footer>
+
+</body>
+</html>
