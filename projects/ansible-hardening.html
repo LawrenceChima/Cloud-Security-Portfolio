@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Case 011 — Infrastructure Automation: Hardening Linux with Ansible, Verified by Compliance Checks | Lawrence Mbah</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css">
+<style>
+  .matrix { width:100%; max-width:100%; border-collapse:collapse; font-size:0.92rem; margin:1rem 0 1.5rem; }
+  .matrix th, .matrix td { text-align:left; padding:0.5rem 0.6rem; border-bottom:1px solid rgba(128,128,128,0.35); vertical-align:top; }
+  .matrix th { font-weight:600; }
+  .table-wrap { overflow-x:auto; }
+  pre.code { overflow-x:auto; font-family:var(--font-mono); font-size:0.85rem; line-height:1.5; padding:1rem; border:1px solid rgba(128,128,128,0.35); border-radius:6px; max-width:100%; }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <div class="mark"><a href="../index.html">Lawrence Mbah</a></div>
+    <nav>
+      <a href="../index.html#cases">Case files</a>
+      <a href="https://www.linkedin.com/" target="_blank" rel="noopener">LinkedIn</a>
+    </nav>
+  </div>
+</header>
+
+<div class="file-header">
+  <div class="wrap">
+    <a class="back" href="../index.html#cases">&larr; All case files</a>
+    <div class="file-meta">
+      <span>CASE 011</span>
+      <span class="status resolved" style="display:inline-block;">RESOLVED</span>
+      <span>ENV: Ubuntu 24.04 (VirtualBox), Ansible 2.16.3</span>
+    </div>
+    <h1>Infrastructure automation: hardening Linux with Ansible, verified by compliance checks</h1>
+    <p style="max-width:60ch; color:var(--ink-soft);">An Ansible playbook that puts a Linux host into a defined secure state, with every task labelled by the ISO 27001 and SOC 2 control it supports. Tested with a full detect, fix and verify loop: two controls broken on purpose, caught by a compliance script, repaired by the playbook, and re-checked.</p>
+    <div class="stack">
+      <span class="tag-pill">Ansible</span>
+      <span class="tag-pill">Infrastructure Automation</span>
+      <span class="tag-pill">Linux Hardening</span>
+      <span class="tag-pill">ISO 27001</span>
+      <span class="tag-pill">SOC 2</span>
+    </div>
+  </div>
+</div>
+
+<article class="wrap">
+  <nav class="toc">
+    <a href="#summary">Summary</a>
+    <a href="#scope">Scope</a>
+    <a href="#playbook">The playbook</a>
+    <a href="#firstrun">Phase 1: First run</a>
+    <a href="#drift">Phase 2: Breaking controls</a>
+    <a href="#fix">Phase 3: Fixing and verifying</a>
+    <a href="#reboot">Phase 4: The reboot test</a>
+    <a href="#exceptions">Exceptions register</a>
+    <a href="#lessons">Lessons learned</a>
+  </nav>
+
+  <div class="case-body">
+
+    <h2 id="summary">Summary</h2>
+    <p>Case 010 built a script that checks whether a Linux machine meets ten security controls. That tells you when something is wrong. It does not fix it, and fixing by hand on every machine does not scale or leave a record. This case adds the other half: an Ansible playbook that describes the secure state and applies it. Ansible works by declaring the end state ("the firewall is enabled", "this line exists in this file") and changing only what differs, so the same file can be run again and again safely.</p>
+    <p>The test was a full loop. I deliberately disabled the firewall and weakened the password-length setting. The Case 010 script caught both (<strong>7 of 10 controls passing</strong>). Running the playbook repaired them, and the script confirmed the result (<strong>9 of 10</strong>, with only the accepted-risk disk encryption check still failing).</p>
+    <p>A reviewer then pointed out that a fix verified in the same session might not survive a restart. I rebooted the machine and ran the checker <em>without</em> re-applying the playbook. It <strong>failed</strong>: the time-synchronisation control (C9) had not persisted. I could not find the root cause, added a documented boot-time safeguard to the playbook, and a second reboot test passed.</p>
+
+    <h2 id="scope">Scope and honest limits</h2>
+    <ul>
+      <li>The playbook runs against one machine, the lab VM itself, using a local connection. It shows the method, not a fleet-wide rollout.</li>
+      <li>It enforces a small set of controls and is <strong>not</strong> a full CIS Benchmark implementation. Each task is labelled with the ISO 27001:2022 Annex A control and SOC 2 criterion it supports, but that is a mapping, not a claim of compliance.</li>
+      <li>SSH checks (C1, C2) and the empty-password check (C7) are not in the playbook: the VM has no SSH server and no empty-password accounts, so there was nothing to enforce. Disk encryption (C10) remains an accepted risk, as documented in Case 010.</li>
+      <li>Not tested: whether ordinary use of the machine still works after hardening beyond the checks below, and a comparison against a second independent audit tool. The VM has no SSH server, so there was no remote management connection to test; the VirtualBox console was the management route and kept working.</li>
+    </ul>
+
+    <h2 id="playbook">The playbook</h2>
+    <p>Ansible was installed from Ubuntu's package archive (ansible-core 2.16.3). The inventory lists one host, the VM itself, with a local connection. The playbook ended up with thirteen tasks. The first ten, written before the reboot test, are:</p>
+<pre class="code">---
+- name: Harden Ubuntu host, mapped to ISO 27001 and SOC 2
+  hosts: local
+  become: true
+  tasks:
+    - name: C3 (A.8.20, CC6.6) Host firewall enabled
+      community.general.ufw:
+        state: enabled
+
+    - name: C4 (A.8.8, CC7.1) Unattended upgrades installed
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+
+    - name: C4 (A.8.8, CC7.1) Unattended upgrades enabled and running
+      ansible.builtin.systemd:
+        name: unattended-upgrades
+        enabled: true
+        state: started
+
+    - name: C5 (A.8.15, CC7.2) Audit daemon installed
+      ansible.builtin.apt:
+        name: auditd
+        state: present
+
+    - name: C5 (A.8.15, CC7.2) Audit daemon enabled and running
+      ansible.builtin.systemd:
+        name: auditd
+        enabled: true
+        state: started
+
+    - name: C6 (A.5.17, CC6.1) Minimum password length 12
+      ansible.builtin.lineinfile:
+        path: /etc/security/pwquality.conf
+        regexp: '^\s*#?\s*minlen\s*='
+        line: 'minlen = 12'
+
+    - name: C8 (A.8.3, CC6.1) Shadow file permissions 0640
+      ansible.builtin.file:
+        path: /etc/shadow
+        owner: root
+        group: shadow
+        mode: '0640'
+
+    - name: C9 (A.8.17, CC7.2) Time synchronisation service running
+      ansible.builtin.systemd:
+        name: systemd-timesyncd
+        enabled: true
+        state: started
+
+    - name: Default file permission mask 027
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: '^UMASK\s'
+        line: 'UMASK 027'
+
+    - name: Core dumps disabled
+      ansible.builtin.lineinfile:
+        path: /etc/security/limits.conf
+        regexp: '^\*\s+hard\s+core'
+        line: '* hard core 0'</pre>
+    <p>The last three tasks were added after the reboot test (Phase 4):</p>
+<pre class="code">    - name: C9 (A.8.17, CC7.2) Boot-time safeguard for time synchronisation
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ensure-timesync.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Ensure time synchronisation is running
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/bin/systemctl start systemd-timesyncd.service
+
+          [Install]
+          WantedBy=multi-user.target
+      register: timesync_unit
+
+    - name: Reload systemd when the safeguard changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: timesync_unit.changed
+
+    - name: C9 (A.8.17, CC7.2) Safeguard enabled and started
+      ansible.builtin.systemd:
+        name: ensure-timesync.service
+        enabled: true
+        state: started</pre>
+    <p>Putting the control ID and standard reference in each task name means the playbook's own output reads like evidence: every line says which control it is acting on.</p>
+
+    <h2 id="firstrun">Phase 1: First run</h2>
+    <p>A syntax check passed, then a dry run (<code>--check</code>, which reports what would change without changing anything) and a real run. On this first pass both reported <code>ok=11 changed=2</code>: two tasks needed to act, and the other nine found the machine already in the desired state.</p>
+<pre class="code">PLAY RECAP
+localhost : ok=11  changed=2  unreachable=0  failed=0  skipped=0  rescued=0  ignored=0</pre>
+    <p>The two changes were the time-synchronisation service task (C9) and the default file-permission mask. Neither is flagged by the Case 010 script for the umask, because that script does not test it, so this is a case where the playbook enforced a setting the checks do not yet cover. For C9, the script's check already passed, so the change probably concerned the service being enabled or started and not the clock being out of sync; I did not check which at the time; Phase 4 shows the time service does not reliably start at boot on this machine.</p>
+
+    <h2 id="drift">Phase 2: Breaking controls on purpose</h2>
+    <p>To test detection, I turned the firewall off (<code>ufw disable</code>) and edited the password-quality file to require only 8 characters. The Case 010 script, run straight afterwards, caught both.</p>
+    <figure>
+      <img src="screenshots/ans-drift-7of10.png" alt="Evidence report showing C3 host firewall FAIL and C6 password minimum length FAIL, with a summary of 7 passed, 3 failed">
+      <figcaption>Detect: C3 (firewall) and C6 (password length) fail, so the summary drops to 7 passed, 3 failed, at 13:16 UTC.</figcaption>
+    </figure>
+
+    <h2 id="fix">Phase 3: Fixing and verifying</h2>
+    <p>I re-ran the playbook. It reported <code>changed=2</code>: it re-enabled the firewall and restored the password-length setting, and every other task, including the time-sync and umask tasks it had changed on the first run, reported <code>ok</code> because they were already correct. That is idempotency in practice: the playbook touched only what had drifted.</p>
+    <figure>
+      <img src="screenshots/ans-playbook-fix.png" alt="Ansible play recap showing ok=11 changed=2, with the C6 minimum password length task shown as changed and the other visible tasks as ok">
+      <figcaption>Fix: the password-length task shows <code>changed</code> and the other visible tasks show <code>ok</code>. The recap reads <code>ok=11 changed=2</code>. The second changed task, the firewall, is above the cropped area.</figcaption>
+    </figure>
+    <p>Re-running the compliance script then confirmed the repair.</p>
+    <figure>
+      <img src="screenshots/ans-verify-9of10.png" alt="Evidence report showing all checks passing except C10 disk encryption, with a summary of 9 passed, 1 failed">
+      <figcaption>Verify: back to 9 passed, 1 failed at 13:21 UTC. The one failure is C10 (disk encryption), the documented accepted risk.</figcaption>
+    </figure>
+    <div class="table-wrap">
+    <table class="matrix">
+      <thead><tr><th>Step</th><th>Tool</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td>Break two controls</td><td>ufw disable, edit minlen</td><td>Firewall off, minimum length 8</td></tr>
+        <tr><td>Detect</td><td>Case 010 script</td><td>7 passed, 3 failed (C3, C6, C10)</td></tr>
+        <tr><td>Fix</td><td>Ansible playbook</td><td>ok=11, changed=2</td></tr>
+        <tr><td>Verify</td><td>Case 010 script</td><td>9 passed, 1 failed (C10 only)</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h2 id="reboot">Phase 4: The reboot test</h2>
+    <p>The checks so far showed the settings were correct at that moment. They did not show the settings persist. To test persistence I rebooted the VM and ran the checker straight away, <strong>without running the playbook again</strong>, so that any setting that was only active in memory, and not saved properly, would fail.</p>
+    <p><strong>Result: 8 passed, 2 failed.</strong> C9 (clock synchronised) failed, in addition to the accepted C10. Waiting 90 seconds and re-running did not help, so this was not just a slow start after boot.</p>
+<pre class="code">| C9  | A.8.17 | CC7.2 | Clock synchronised (NTP)        | FAIL |
+Summary: 8 passed, 2 failed
+
+System clock synchronized: no
+NTP service: inactive
+systemd-timesyncd.service: Loaded ... enabled; Active: inactive (dead)</pre>
+    <p>The time service was enabled but not running, and the journal had no entries for it from this boot. Started by hand it worked at once: the clock synchronised within 20 seconds. A second reboot gave the same result (<code>NTP service: inactive</code>), so the failure repeats at every boot. It also matches the very first Case 010 baseline, where C9 failed on this machine.</p>
+    <p><strong>What I ruled out.</strong> The service has only two start conditions (the ability to set the system clock, and not running inside a container), and neither depends on boot timing. No competing time daemon (<code>chronyd</code>, <code>ntpd</code>) is installed; VirtualBox's own guest service is present but is not a condition of this unit. The service is linked into early boot, and the checks I ran reported no ordering problem or logged skip. I did not find the root cause.</p>
+    <p><strong>The workaround.</strong> Since the cause was unexplained, I added a small start-at-boot job to the playbook, a one-shot systemd unit that starts the time service late in boot (the three tasks listed above). It is a workaround, not a root-cause fix, and it is recorded as an exception below.</p>
+    <p><strong>Re-test.</strong> I applied the updated playbook, rebooted, and checked again without running the playbook. This time the clock was synchronised immediately after boot and the checker passed:</p>
+<pre class="code">System clock synchronized: yes
+NTP service: active
+
+| C9  | A.8.17 | CC7.2 | Clock synchronised (NTP) | PASS |
+Summary: 9 passed, 1 failed</pre>
+
+    <h2 id="exceptions">Exceptions register</h2>
+    <p>Each exception is recorded with its scope, the reason, and the event that should trigger a fresh review, so the decision can be revisited when the machine's role changes.</p>
+    <div class="table-wrap">
+    <table class="matrix">
+      <thead><tr><th>Exception</th><th>Scope</th><th>Reason</th><th>Review trigger</th></tr></thead>
+      <tbody>
+        <tr><td>C10 disk encryption not enabled</td><td>This lab VM only</td><td>Throwaway VM with no real data; encrypting an installed disk needs a reinstall</td><td>The machine ever holds real data, leaves the lab, or is rebuilt: enable LUKS at install</td></tr>
+        <tr><td>C1, C2 SSH checks not enforced</td><td>This VM</td><td>No SSH server installed, so there is nothing to configure</td><td>An SSH server is installed or remote access is added</td></tr>
+        <tr><td>Boot-time safeguard for the time service</td><td>This VM</td><td>The time service does not start at boot and the cause is unexplained; the safeguard is a workaround</td><td>After an OS or systemd update, or a rebuild: remove the safeguard, reboot, and re-test to see if it is still needed</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h2 id="lessons">Lessons learned</h2>
+    <p>The most valuable result came from a reviewer's comment: a fix that passes in the same session is not the same as a fix that persists. Both the playbook (<code>ok</code>) and the checker (<code>PASS</code>) were satisfied before the reboot, and both were missing a fault that only appeared after a restart. Only the reboot test, run without re-applying the playbook, exposed it. The second strongest part of this project is the pairing: one tool that checks and another that fixes, with the checker acting as an independent test of the fixer. If the playbook had been wrong, the script would have caught it, and the reverse is also true. The second lesson is that automation finds gaps in monitoring. The playbook enforced the default umask, which the ten checks did not test, so the checks need a new line for it; a script can only report on what it has been taught to look at. The third is the limit of scale: everything here ran on one machine through a local connection. Applying the same playbook across many servers is the point of Ansible, but I did not test that here, and in a real environment changes like these would go through review before being applied.</p>
+
+  </div>
+</article>
+
+<footer>
+  <div class="wrap">
+    Lawrence Mbah (Chima Mbah) · <a href="../index.html#cases">Back to case files</a>
+  </div>
+</footer>
+
+</body>
+</html>
